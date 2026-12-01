@@ -27,7 +27,19 @@ from generate_startend_row_indices import (
   generate_empty_mask,
 )
 from functools import partial
-from test_util import attention_ref, detect_fa_versions, kv_shared_detected, KV_SHARED_D_DV
+from test_util import (
+    attention_ref,
+    detect_fa_versions,
+    kv_shared_detected,
+    KV_SHARED_D_DV,
+    SWAPAB_AVAILABLE,
+    SWAPAB_D_DV,
+    assert_all_written,
+    check_lse,
+    expect_swapab,
+    poison_empty_buffers,
+    record_swapab,
+)
 
 # batch_size, seqlen_q, seqlen_k, nheads, nheads_kv
 shape_cases = (
@@ -39,6 +51,11 @@ shape_cases = (
         (2, 8192, 8192, 14, 1),
         (2, 16384, 16384, 4, 1),
         (1, 1, 127, 1, 1),
+        (2, 1, 2048, 16, 1),
+        (2, 1, 4096, 32, 8),
+        (64, 1, 1000, 64, 8),
+        (1, 1, 16384, 8, 8),
+        (128, 1, 256, 16, 2),
         (1, 128, 127, 1, 1),
         (1, 127, 128, 1, 1),
         (2, 16383, 16384, 4, 1),
@@ -91,57 +108,14 @@ d_dv_cases = [
 fa_versions = detect_fa_versions()
 
 
-_POISON_DTYPES = (paddle.float16, paddle.bfloat16, paddle.float32)
-
-
 @pytest.fixture(autouse=True)
-def _poison_empty(monkeypatch):
-    """Hand every FlashMask empty / empty_like float buffer out as NaN.
+def _poison_empty():
+    """Hand every FlashMask empty / empty_like float buffer out as NaN (see test_util.py).
 
     A row the kernels never write then shows up as NaN in the outputs / gradients.
-    Without this, a missed row only fails when the allocator happens to return
-    non-zero memory: the rows most likely to be missed (fully masked query rows,
-    key blocks no query attends) have an all-zero output / gradient, which fresh,
-    driver-zeroed memory already matches.
-    The forward O goes through `empty`, dQ/dK/dV through `empty_like`. Integer
-    buffers (block counts, scheduler counters) are left alone.
-    Only the FlashMask cutedsl path allocates through this backend.
     """
-    try:
-        import flashmask.backend._paddle as fm_paddle_backend
-    except (ImportError, ModuleNotFoundError):
+    with poison_empty_buffers():
         yield
-        return
-    backend = fm_paddle_backend.PaddleBackend
-    orig_empty = backend.empty
-    orig_empty_like = backend.empty_like
-
-    def poisoned_empty(self, shape, dtype=None):
-        t = orig_empty(self, shape, dtype)
-        if t.dtype in _POISON_DTYPES:
-            t = paddle.full_like(t, float("nan"))
-        return t
-
-    def poisoned_empty_like(self, x, dtype=None):
-        t = orig_empty_like(self, x, dtype)
-        if t.dtype in _POISON_DTYPES:
-            t = paddle.full_like(t, float("nan"))
-        return t
-
-    monkeypatch.setattr(backend, "empty", poisoned_empty)
-    monkeypatch.setattr(backend, "empty_like", poisoned_empty_like)
-    yield
-
-
-def _assert_all_written(name, t):
-    """With _poison_empty, NaN / inf means some rows were never written by the kernel."""
-    bad = ~paddle.isfinite(t.astype(paddle.float32))
-    if bool(bad.any().item()):
-        idx = paddle.nonzero(bad)
-        raise AssertionError(
-            f"flashmask {name} has {idx.shape[0]} NaN/inf elements (never written by the "
-            f"kernel?); first index (b, s, h, d) = {idx[0].tolist()}"
-        )
 
 # learnable_sink supports fp16/bf16/fp32, independent of the q/k/v dtype.
 _SINK_DTYPES = [paddle.bfloat16, paddle.float16, paddle.float32]
@@ -160,16 +134,35 @@ def generate_shapes():
         )
 
 
-def _generate_shape_params():
-    for batch_size, seqlen_q, seqlen_k, nheads, nheads_kv in shape_cases:
+def _generate_shape_params(cases=shape_cases):
+    # Columns after nheads_kv (the sink dtype of infer_shape_cases) follow the mask heads.
+    for batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, *rest in cases:
         if nheads_kv == 1:
           nheads_startend_row_indices_values = [1]
         else:
           nheads_startend_row_indices_values = [1, nheads_kv]
         for nheads_startend_row_indices in nheads_startend_row_indices_values:
             yield (
-                batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, nheads_startend_row_indices
+                batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, nheads_startend_row_indices, *rest
             )
+
+
+_MASK_GENERATORS = [
+    partial(generate_none_mask, causal=False), # full
+    partial(generate_none_mask, causal=True), # causal
+    partial(generate_sliding_window_mask), # sliding window
+    partial(generate_causal_document_mask), # causal document mask
+    partial(generate_document_mask), # document mask
+    partial(generate_share_question_mask), # share question mask
+    partial(generate_global_sliding_window_mask), # global sliding window
+    partial(generate_causal_blockwise_mask), # causal blockwise mask
+    partial(generate_prefix_lm_document_mask), # prefix lm document mask
+    partial(generate_prefix_lm_causal_mask), # prefix lm causal mask
+    partial(generate_qk_sparse_mask), # qk-sparse mask
+    partial(generate_random_eviction_mask), # random eviction mask
+    partial(generate_empty_mask),
+]
+
 
 @pytest.mark.parametrize("dtype", [paddle.bfloat16])
 @pytest.mark.parametrize("fa_version", fa_versions)
@@ -183,27 +176,25 @@ def _generate_shape_params():
     "batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, nheads_startend_row_indices, sink_dtype",
     list(generate_shapes())
 )
-@pytest.mark.parametrize(
-    "gen_startend_row_indices",
-    [
-        partial(generate_none_mask, causal=False), # full
-        partial(generate_none_mask, causal=True), # causal
-        partial(generate_sliding_window_mask), # sliding window
-        partial(generate_causal_document_mask), # causal document mask
-        partial(generate_document_mask), # document mask
-        partial(generate_share_question_mask), # share question mask
-        partial(generate_global_sliding_window_mask), # global sliding window
-        partial(generate_causal_blockwise_mask), # causal blockwise mask
-        partial(generate_prefix_lm_document_mask), # prefix lm document mask
-        partial(generate_prefix_lm_causal_mask), # prefix lm causal mask
-        partial(generate_qk_sparse_mask), # qk-sparse mask
-        partial(generate_random_eviction_mask), # random eviction mask
-        partial(generate_empty_mask),
-    ],
-)
+@pytest.mark.parametrize("gen_startend_row_indices", _MASK_GENERATORS)
 def test_flashmask(
     batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, d, dv, nheads_startend_row_indices, sink_dtype, kv_mode, fa_version, dtype, gen_startend_row_indices, softcap=0.0
 ):
+    _check_flashmask(
+        batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, d, dv, nheads_startend_row_indices,
+        sink_dtype, kv_mode, fa_version, dtype, gen_startend_row_indices, train=True, softcap=softcap,
+    )
+
+
+def _check_flashmask(
+    batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, d, dv, nheads_startend_row_indices, sink_dtype, kv_mode, fa_version, dtype, gen_startend_row_indices, train, softcap=0.0
+):
+    """Forward against the fp32 reference; with train=True also dQ/dK/dV/dsink.
+
+    train=False is inference: q/k/v keep the default stop_gradient=True and there is
+    no backward. It checks the LSE instead and, for seqlen_q = 1, which forward kernel
+    ran (see test_util.expect_swapab). sink_dtype None means no learnable_sink.
+    """
     paddle.seed(2026)
     assert nheads % nheads_kv == 0
 
@@ -216,18 +207,23 @@ def test_flashmask(
     if kv_shared and (d, dv) not in KV_SHARED_D_DV:
         pytest.skip(f"Skipping kv shared for d{d}-dv{dv}: merge not implemented")
 
+    # Only the fa4 cutedsl kernels handle head_dim > 256 (the big-headdim kernels);
+    # fa3 (SM90) has no such kernel and would assert (see _is_valid_flash_dims).
+    if fa_version != 4 and max(d, dv) > 256:
+        pytest.skip(f"Skipping d{d}-dv{dv} on fa{fa_version}: head_dim > 256 is fa4 only")
+
     startend_row_indices, causal = gen_startend_row_indices(batch_size, seqlen_q, seqlen_k, nheads_startend_row_indices)
 
     if (batch_size, seqlen_q, seqlen_k, nheads, nheads_kv) == (2, 7600, 7600, 32, 8) and fa_version == 3:
         pytest.skip("Skipping (2,7600,7600,32,8) on fa3 due to OOM")
 
-    use_sink = True
+    use_sink = sink_dtype is not None
 
     q_ref = paddle.randn(shape=[batch_size, seqlen_q, nheads, d], dtype=dtype)
     k_ref = paddle.randn(shape=[batch_size, seqlen_k, nheads_kv, d], dtype=dtype)
 
-    q_ref.stop_gradient = False
-    k_ref.stop_gradient = False
+    q_ref.stop_gradient = not train
+    k_ref.stop_gradient = not train
 
     def make_qkv(q_src, k_src, v_src):
         """One (q, k, v) triplet. In shared mode v is a stride-1 view onto k.
@@ -238,13 +234,13 @@ def test_flashmask(
         """
         q = q_src.detach().clone()
         k = k_src.detach().clone()
-        q.stop_gradient = False
-        k.stop_gradient = False
+        q.stop_gradient = not train
+        k.stop_gradient = not train
         if kv_shared:
             v = k[..., :dv]
         else:
             v = v_src.detach().clone()
-            v.stop_gradient = False
+            v.stop_gradient = not train
         return q, k, v
 
     if kv_shared:
@@ -255,7 +251,7 @@ def test_flashmask(
         )
     else:
         v_ref = paddle.randn(shape=[batch_size, seqlen_k, nheads_kv, dv], dtype=dtype)
-        v_ref.stop_gradient = False
+        v_ref.stop_gradient = not train
 
     q_bf16, k_bf16, v_bf16 = make_qkv(q_ref, k_ref, v_ref)
     q, k, v = make_qkv(q_ref, k_ref, v_ref)
@@ -273,23 +269,25 @@ def test_flashmask(
         sink_bf16 = sink_ref.detach().clone()
         sink = sink_ref.detach().clone()
 
-        sink_bf16.stop_gradient = False
-        sink_ref.stop_gradient = False
-        sink.stop_gradient = False
+        sink_bf16.stop_gradient = not train
+        sink_ref.stop_gradient = not train
+        sink.stop_gradient = not train
     else:
         sink_ref = None
         sink_bf16 = None
         sink = None
 
-    out_ref, attn_ref, p_sink_ref = attention_ref(
+    ref_out = attention_ref(
         q_ref,
         k_ref,
         v_ref,
         causal=causal,
         attn_bias=attn_bias,
         learnable_sink=sink_ref,
-        return_p_sink=True,
+        return_p_sink=use_sink,
     )
+    out_ref, attn_ref = ref_out[0], ref_out[1]
+    p_sink_ref = ref_out[2] if use_sink else None
 
     out_bf16, attn_bf16 = attention_ref(
         q_bf16,
@@ -321,15 +319,21 @@ def test_flashmask(
             f"Invalid flash attention version: {fa_version}"
         )
 
-    out, lse = flashmask_attention(
-        q,
-        k,
-        v,
-        startend_row_indices=startend_row_indices,
-        causal=causal,
-        return_softmax_lse=True,
-        learnable_sink=sink,
+    # None: this FlashMask has no SwapAB decode kernel, so there is no path to check.
+    swapab_expected = (
+        None if train or not SWAPAB_AVAILABLE
+        else expect_swapab(seqlen_q, d, dv, nheads, nheads_kv, fa_version)
     )
+    with record_swapab() as swapab_taken:
+        out, lse = flashmask_attention(
+            q,
+            k,
+            v,
+            startend_row_indices=startend_row_indices,
+            causal=causal,
+            return_softmax_lse=True,
+            learnable_sink=sink,
+        )
     print(f"flashmask Output max diff: {(out - out_ref).abs().max().item()}")
     print(f"flashmask Output mean diff: {(out - out_ref).abs().mean().item()}")
     # if not causal:
@@ -339,8 +343,22 @@ def test_flashmask(
     # Check that FlashAttention's numerical error is at most twice the numerical error
     # of a Pytorch implementation.
 
-    _assert_all_written("out", out)
+    assert_all_written("out", out)
     assert (out - out_ref).abs().max().item() <= rtol * (out_bf16 - out_ref).abs().max().item() + fwd_atol
+
+    if not train:
+        if swapab_expected is not None:
+            took_swapab = True in swapab_taken
+            assert took_swapab == swapab_expected, (
+                f"expected the {'SwapAB decode' if swapab_expected else 'main'} forward kernel, "
+                f"but the {'SwapAB decode' if took_swapab else 'main'} kernel ran"
+            )
+        check_lse(
+            lse, q_ref, k_ref, q_bf16, k_bf16, attn_bias, causal, rtol, sink_ref,
+            strict_sink=bool(swapab_expected),
+        )
+        paddle.device.cuda.empty_cache()
+        return
 
     g = paddle.randn(shape=out.shape, dtype=out.dtype)
     out.backward(g)
@@ -348,7 +366,7 @@ def test_flashmask(
     out_bf16.backward(g)
 
     for name, grad in (("dQ", q.grad), ("dK", k.grad)) + ((("dV", v.grad),) if not kv_shared else ()):
-        _assert_all_written(name, grad)
+        assert_all_written(name, grad)
 
     print(f"flashmask dQ max diff: {(q.grad - q_ref.grad).abs().max().item()}")
     print(f"flashmask dK max diff: {(k.grad - k_ref.grad).abs().max().item()}")
@@ -427,3 +445,71 @@ def test_flashmask(
         )
 
     paddle.device.cuda.empty_cache()
+
+
+# ---------------------------------------------------------------------------
+# Inference: forward only, q/k/v at the default stop_gradient=True. On SM100 a
+# seqlen_q = 1 call takes the SwapAB decode kernel; the controls below take the
+# main kernel.
+# ---------------------------------------------------------------------------
+
+# Marks an infer_shape_cases row without learnable_sink. An object (not None) keeps the
+# pytest id "sink_dtype<i>", which conftest's _ID_RE parses.
+NO_SINK = object()
+
+# batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, sink_dtype
+infer_shape_cases = [
+    # SwapAB decode on SM100. Short and odd seqlen_k, long KV (split over several CTAs),
+    # a large batch (one split), and 1 .. 32 query heads per KV head.
+    (1, 1, 1, 8, 1, NO_SINK),
+    (4, 1, 127, 16, 4, NO_SINK),
+    (2, 1, 128, 32, 1, NO_SINK),  # 32 query heads per KV head: main kernel at dv 512
+    (3, 1, 129, 16, 16, NO_SINK),
+    (8, 1, 1000, 64, 8, NO_SINK),
+    (1, 1, 16384, 16, 1, NO_SINK),
+    (2, 1, 32768 + 3, 8, 4, NO_SINK),
+    (128, 1, 256, 16, 1, NO_SINK),
+    (2, 1, 4097, 128, 4, NO_SINK),
+    # Long KV, 8 query heads: MHA / GQA / MQA, run over every (d, dv) including the
+    # SM100 big-head-dim kernels.
+    (1, 1, 16384, 8, 8, NO_SINK),
+    (3, 1, 16385, 8, 2, NO_SINK),
+    (2, 1, 16383, 8, 1, NO_SINK),
+    # learnable_sink on SwapAB: one split, 32 splits (sink on split 0 only), 4 splits with
+    # GQA (sink indexed per query head), MHA
+    (2, 1, 1000, 16, 2, paddle.bfloat16),
+    (1, 1, 16384, 16, 1, paddle.float16),
+    (2, 1, 4097, 32, 4, paddle.float32),
+    (1, 1, 129, 8, 8, paddle.float32),
+    # main kernel: 64 query heads per KV head, without and with learnable_sink
+    (2, 1, 300, 64, 1, NO_SINK),
+    (2, 1, 300, 64, 1, paddle.bfloat16),
+]
+
+# d80 has no SwapAB kernel and takes the main kernel.
+infer_d_dv_cases = list(SWAPAB_D_DV) + [(80, 80)]
+
+
+@pytest.mark.parametrize("dtype", [paddle.bfloat16])
+@pytest.mark.parametrize("fa_version", fa_versions)
+@pytest.mark.parametrize("kv_mode", ["split", "shared"])
+@pytest.mark.parametrize(
+    "d, dv",
+    infer_d_dv_cases,
+    ids=[f"d{c[0]}-dv{c[1]}" for c in infer_d_dv_cases]
+)
+@pytest.mark.parametrize(
+    "batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, nheads_startend_row_indices, sink_dtype",
+    list(_generate_shape_params(infer_shape_cases))
+)
+@pytest.mark.parametrize("gen_startend_row_indices", _MASK_GENERATORS)
+def test_flashmask_infer(
+    batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, d, dv, nheads_startend_row_indices, sink_dtype, kv_mode, fa_version, dtype, gen_startend_row_indices, softcap=0.0
+):
+    if seqlen_k < 8 and gen_startend_row_indices.func in (generate_qk_sparse_mask, generate_random_eviction_mask):
+        pytest.skip(f"{gen_startend_row_indices.func.__name__} needs seqlen_k >= 8")
+    _check_flashmask(
+        batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, d, dv, nheads_startend_row_indices,
+        None if sink_dtype is NO_SINK else sink_dtype, kv_mode, fa_version, dtype,
+        gen_startend_row_indices, train=False, softcap=softcap,
+    )
