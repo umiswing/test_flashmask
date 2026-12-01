@@ -31,7 +31,7 @@ def cal_tflops(flops, time_ms):
 # SM100 big-headdim backward merges dK and dV into a single accumulator. The pair
 # list and the detection predicate live in test_util.py so that the benchmark and the
 # tests cannot drift apart (the predicate mirrors flashmask/cute/interface.py).
-from test_util import KV_SHARED_D_DV, kv_shared_detected
+from test_util import KV_SHARED_D_DV, kv_shared_detected, poison_empty_buffers
 
 
 def do_bench(fn, S):
@@ -63,31 +63,13 @@ def flashmask_bwd_call(query, key, value, out, gradOut, lse, startend_row_indice
 
 @contextlib.contextmanager
 def _poison_empty():
-    """FlashMask empty / empty_like float buffers as NaN (see test_flashmask.py), so an
+    """FlashMask empty / empty_like float buffers as NaN (see test_util.py), so an
     output row the kernels never write shows up in the --check_masks output check.
     Older flashmask builds without flashmask.backend run unpoisoned (a warning says so)."""
-    try:
-        import flashmask.backend._paddle as fm_paddle_backend
-    except ImportError:
-        print("[acc] flashmask.backend._paddle not found: outputs are not NaN-poisoned")
+    with poison_empty_buffers() as active:
+        if not active:
+            print("[acc] flashmask.backend._paddle not found: outputs are not NaN-poisoned")
         yield
-        return
-    backend = fm_paddle_backend.PaddleBackend
-    orig_empty, orig_empty_like = backend.empty, backend.empty_like
-
-    def poisoned(f):
-        def g(self, *args, **kwargs):
-            t = f(self, *args, **kwargs)
-            if t.dtype in (paddle.float16, paddle.bfloat16, paddle.float32):
-                t = paddle.full_like(t, float("nan"))
-            return t
-        return g
-
-    backend.empty, backend.empty_like = poisoned(orig_empty), poisoned(orig_empty_like)
-    try:
-        yield
-    finally:
-        backend.empty, backend.empty_like = orig_empty, orig_empty_like
 
 
 def test_mask(

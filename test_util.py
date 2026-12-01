@@ -1,9 +1,16 @@
+import contextlib
 import math
-from einops import repeat, rearrange
-import paddle
-from einops import rearrange, repeat
+from unittest import mock
 
+from einops import rearrange, repeat
+import paddle
 import numpy as np
+
+try:
+    import flashmask.cute.ops.fwd as fwd_ops
+except (ImportError, ModuleNotFoundError):
+    # An older FlashMask build with no SwapAB decode kernel.
+    fwd_ops = None
 
 def detect_fa_versions():
     # Auto-select fa version by GPU arch:
@@ -342,3 +349,178 @@ def blockmask_to_densemask(blockmask, q_len, k_len, dtype, causal=True):
     # print(densemask)
 
     return densemask.astype(paddle.bool)
+
+
+# ---------------------------------------------------------------------------
+# NaN-poisoned allocations: a row the kernels never write surfaces as NaN
+# ---------------------------------------------------------------------------
+
+POISON_DTYPES = (paddle.float16, paddle.bfloat16, paddle.float32)
+
+
+@contextlib.contextmanager
+def poison_empty_buffers():
+    """Hand every FlashMask empty / empty_like float buffer out as NaN.
+
+    A row the kernels never write then shows up as NaN in the outputs / gradients.
+    Without this, a missed row only fails when the allocator happens to return
+    non-zero memory: the rows most likely to be missed (fully masked query rows,
+    key blocks no query attends) have an all-zero output / gradient, which fresh,
+    driver-zeroed memory already matches.
+    The forward O goes through `empty`, dQ/dK/dV through `empty_like`. Integer
+    buffers (block counts, scheduler counters) are left alone.
+    Only the FlashMask cutedsl path allocates through this backend.
+
+    Yields whether poisoning is active: False when this FlashMask build has no
+    flashmask.backend, in which case nothing is patched.
+    """
+    try:
+        import flashmask.backend._paddle as fm_paddle_backend
+    except (ImportError, ModuleNotFoundError):
+        yield False
+        return
+    backend = fm_paddle_backend.PaddleBackend
+    orig_empty, orig_empty_like = backend.empty, backend.empty_like
+
+    def poisoned_empty(self, shape, dtype=None):
+        t = orig_empty(self, shape, dtype)
+        if t.dtype in POISON_DTYPES:
+            t = paddle.full_like(t, float("nan"))
+        return t
+
+    def poisoned_empty_like(self, x, dtype=None):
+        t = orig_empty_like(self, x, dtype)
+        if t.dtype in POISON_DTYPES:
+            t = paddle.full_like(t, float("nan"))
+        return t
+
+    backend.empty = poisoned_empty
+    backend.empty_like = poisoned_empty_like
+    try:
+        yield True
+    finally:
+        backend.empty, backend.empty_like = orig_empty, orig_empty_like
+
+
+def assert_all_written(name, t):
+    """With poison_empty_buffers, NaN / inf means some rows were never written by the kernel."""
+    bad = ~paddle.isfinite(t.astype(paddle.float32))
+    if bool(bad.any().item()):
+        idx = paddle.nonzero(bad)
+        raise AssertionError(
+            f"flashmask {name} has {idx.shape[0]} NaN/inf elements (never written by the "
+            f"kernel?); first index (b, s, h, d) = {idx[0].tolist()}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Which SM100 forward kernel a call takes (SwapAB decode vs the main kernel)
+# ---------------------------------------------------------------------------
+
+# (d, dv) pairs the SwapAB decode kernel supports.
+SWAPAB_D_DV = ((128, 128), (192, 128), (256, 256), (512, 512), (576, 512))
+
+# False for an older FlashMask build whose forward has no SwapAB decode kernel.
+SWAPAB_AVAILABLE = fwd_ops is not None and hasattr(fwd_ops, "swapab_decode_supported")
+
+
+def expect_swapab(seqlen_q, d, dv, nheads, nheads_kv, fa_version):
+    """Whether this inference call should take the SwapAB decode kernel."""
+    qhpk = nheads // nheads_kv
+    return (
+        fa_version == 4
+        and paddle.device.cuda.get_device_capability()[0] == 10
+        and seqlen_q == 1
+        and (d, dv) in SWAPAB_D_DV
+        # O of all the query heads of one KV head must fit in TMEM.
+        and qhpk <= (16 if dv == 512 else 32)
+    )
+
+
+@contextlib.contextmanager
+def record_swapab():
+    """Record what each swapab_decode_supported call in _flash_attn_fwd returns.
+
+    It is the last condition of the SwapAB branch, so True means the branch ran.
+    The spy is read-only: the call under it is still the public flashmask_attention.
+    Yields [] (nothing recorded) when the FlashMask build has no SwapAB decode kernel.
+    """
+    if not SWAPAB_AVAILABLE:
+        yield []
+        return
+    real = fwd_ops.swapab_decode_supported
+    taken = []
+
+    def spy(*args, **kwargs):
+        ok = real(*args, **kwargs)
+        taken.append(bool(ok))
+        return ok
+
+    with mock.patch.object(fwd_ops, "swapab_decode_supported", spy):
+        yield taken
+
+
+# ---------------------------------------------------------------------------
+# LSE reference (natural log) for the forward-only tests
+# ---------------------------------------------------------------------------
+
+def lse_ref(q, k, attn_bias, causal, upcast, sink=None):
+    """(b, h, sq) natural-log LSE of the masked scores, and the rows with every key masked.
+
+    upcast=False is the naive low-precision run: the scores are rounded to the input
+    dtype, with k scaled first as attention_ref(reorder_ops=True) does. A learnable sink
+    (h,) is one more score per head, as in attention_ref, so no row is then empty.
+    """
+    seqlen_q, seqlen_k, d = q.shape[1], k.shape[1], q.shape[-1]
+    qhpk = q.shape[2] // k.shape[2]
+    if upcast:
+        q, k = q.astype(paddle.float32), k.astype(paddle.float32)
+    q = q.transpose([0, 2, 1, 3])
+    k = paddle.repeat_interleave(k.transpose([0, 2, 1, 3]), qhpk, axis=1)
+    scale = 1.0 / math.sqrt(d)
+    if upcast:
+        scores = paddle.matmul(q * scale, k, transpose_y=True)
+    else:
+        scores = paddle.matmul(q, k * scale, transpose_y=True).astype(paddle.float32)
+    if causal:
+        # bottom-right aligned, as in attention_ref
+        row = paddle.arange(seqlen_q).reshape([seqlen_q, 1])
+        col = paddle.arange(seqlen_k).reshape([1, seqlen_k])
+        scores = scores.masked_fill(col > row + seqlen_k - seqlen_q, float("-inf"))
+    if attn_bias is not None:
+        scores = scores + attn_bias.astype(paddle.float32)
+    if sink is not None:
+        b, h = scores.shape[0], scores.shape[1]
+        sink_col = sink.astype(paddle.float32).reshape([1, h, 1, 1]).expand([b, h, seqlen_q, 1])
+        scores = paddle.concat([scores, sink_col], axis=-1)
+    empty = (scores == float("-inf")).all(axis=-1)
+    lse = paddle.logsumexp(scores.masked_fill(empty.unsqueeze(-1), 0.0), axis=-1)
+    return lse.masked_fill(empty, float("-inf")), empty
+
+
+def check_lse(
+    lse, q_ref, k_ref, q_bf16, k_bf16, attn_bias, causal, rtol, sink=None, strict_sink=True
+):
+    """LSE within rtol * the naive low-precision error; -inf where every key is masked.
+
+    With a sink the LSE includes it. strict_sink=False (main kernel) also accepts -inf
+    for a row with every key masked: the main kernel skips a fully masked tile and never
+    adds the sink there (its O is 0 either way). SwapAB must write LSE = sink.
+    """
+    lse_up, empty = lse_ref(q_ref, k_ref, attn_bias, causal, upcast=True, sink=sink)
+    lse_naive, _ = lse_ref(q_bf16, k_bf16, attn_bias, causal, upcast=False, sink=sink)
+    assert list(lse.shape) == list(lse_up.shape), f"lse shape {lse.shape} != {lse_up.shape}"
+    # NaN also flags an LSE entry the kernel never wrote (poison_empty_buffers).
+    assert not bool(paddle.isnan(lse).any().item()), "flashmask lse has NaN"
+    assert bool((lse.masked_select(empty) == float("-inf")).all().item()), (
+        "flashmask lse is not -inf for a fully masked row"
+    )
+    keep = ~empty
+    if sink is not None and not strict_sink:
+        _, keys_empty = lse_ref(q_ref, k_ref, attn_bias, causal, upcast=True)
+        keep = keep & ~(keys_empty & (lse == float("-inf")))
+    if bool(keep.any().item()):
+        err = (lse - lse_up).abs().masked_select(keep).max().item()
+        naive_err = (lse_naive - lse_up).abs().masked_select(keep).max().item()
+        print(f"flashmask LSE max diff: {err}, naive low-precision: {naive_err}")
+        assert err <= rtol * naive_err + 1e-3, f"lse max diff {err} > {rtol} * {naive_err} + 1e-3"

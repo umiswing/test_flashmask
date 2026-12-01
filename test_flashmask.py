@@ -1,8 +1,6 @@
 import os
 import math
 import itertools
-import contextlib
-from unittest import mock
 import pytest
 from einops import rearrange, repeat
 import paddle
@@ -12,10 +10,6 @@ except (ImportError, ModuleNotFoundError):
     # Note(umiswing): comment it out if you really want to test in the old way
     assert False
     from paddle.nn.functional.flash_attention import flashmask_attention
-try:
-    import flashmask.cute.ops.fwd as fwd_ops
-except (ImportError, ModuleNotFoundError):
-    fwd_ops = None
 
 from generate_startend_row_indices import (
   startend_row_indices_to_attn_bias,
@@ -33,7 +27,19 @@ from generate_startend_row_indices import (
   generate_empty_mask,
 )
 from functools import partial
-from test_util import attention_ref, detect_fa_versions, kv_shared_detected, KV_SHARED_D_DV
+from test_util import (
+    attention_ref,
+    detect_fa_versions,
+    kv_shared_detected,
+    KV_SHARED_D_DV,
+    SWAPAB_AVAILABLE,
+    SWAPAB_D_DV,
+    assert_all_written,
+    check_lse,
+    expect_swapab,
+    poison_empty_buffers,
+    record_swapab,
+)
 
 # batch_size, seqlen_q, seqlen_k, nheads, nheads_kv
 shape_cases = (
@@ -102,57 +108,14 @@ d_dv_cases = [
 fa_versions = detect_fa_versions()
 
 
-_POISON_DTYPES = (paddle.float16, paddle.bfloat16, paddle.float32)
-
-
 @pytest.fixture(autouse=True)
-def _poison_empty(monkeypatch):
-    """Hand every FlashMask empty / empty_like float buffer out as NaN.
+def _poison_empty():
+    """Hand every FlashMask empty / empty_like float buffer out as NaN (see test_util.py).
 
     A row the kernels never write then shows up as NaN in the outputs / gradients.
-    Without this, a missed row only fails when the allocator happens to return
-    non-zero memory: the rows most likely to be missed (fully masked query rows,
-    key blocks no query attends) have an all-zero output / gradient, which fresh,
-    driver-zeroed memory already matches.
-    The forward O goes through `empty`, dQ/dK/dV through `empty_like`. Integer
-    buffers (block counts, scheduler counters) are left alone.
-    Only the FlashMask cutedsl path allocates through this backend.
     """
-    try:
-        import flashmask.backend._paddle as fm_paddle_backend
-    except (ImportError, ModuleNotFoundError):
+    with poison_empty_buffers():
         yield
-        return
-    backend = fm_paddle_backend.PaddleBackend
-    orig_empty = backend.empty
-    orig_empty_like = backend.empty_like
-
-    def poisoned_empty(self, shape, dtype=None):
-        t = orig_empty(self, shape, dtype)
-        if t.dtype in _POISON_DTYPES:
-            t = paddle.full_like(t, float("nan"))
-        return t
-
-    def poisoned_empty_like(self, x, dtype=None):
-        t = orig_empty_like(self, x, dtype)
-        if t.dtype in _POISON_DTYPES:
-            t = paddle.full_like(t, float("nan"))
-        return t
-
-    monkeypatch.setattr(backend, "empty", poisoned_empty)
-    monkeypatch.setattr(backend, "empty_like", poisoned_empty_like)
-    yield
-
-
-def _assert_all_written(name, t):
-    """With _poison_empty, NaN / inf means some rows were never written by the kernel."""
-    bad = ~paddle.isfinite(t.astype(paddle.float32))
-    if bool(bad.any().item()):
-        idx = paddle.nonzero(bad)
-        raise AssertionError(
-            f"flashmask {name} has {idx.shape[0]} NaN/inf elements (never written by the "
-            f"kernel?); first index (b, s, h, d) = {idx[0].tolist()}"
-        )
 
 # learnable_sink supports fp16/bf16/fp32, independent of the q/k/v dtype.
 _SINK_DTYPES = [paddle.bfloat16, paddle.float16, paddle.float32]
@@ -230,7 +193,7 @@ def _check_flashmask(
 
     train=False is inference: q/k/v keep the default stop_gradient=True and there is
     no backward. It checks the LSE instead and, for seqlen_q = 1, which forward kernel
-    ran (see _expect_swapab). sink_dtype None means no learnable_sink.
+    ran (see test_util.expect_swapab). sink_dtype None means no learnable_sink.
     """
     paddle.seed(2026)
     assert nheads % nheads_kv == 0
@@ -243,6 +206,11 @@ def _check_flashmask(
     kv_shared = kv_mode == "shared"
     if kv_shared and (d, dv) not in KV_SHARED_D_DV:
         pytest.skip(f"Skipping kv shared for d{d}-dv{dv}: merge not implemented")
+
+    # Only the fa4 cutedsl kernels handle head_dim > 256 (the big-headdim kernels);
+    # fa3 (SM90) has no such kernel and would assert (see _is_valid_flash_dims).
+    if fa_version != 4 and max(d, dv) > 256:
+        pytest.skip(f"Skipping d{d}-dv{dv} on fa{fa_version}: head_dim > 256 is fa4 only")
 
     startend_row_indices, causal = gen_startend_row_indices(batch_size, seqlen_q, seqlen_k, nheads_startend_row_indices)
 
@@ -352,11 +320,11 @@ def _check_flashmask(
         )
 
     # None: this FlashMask has no SwapAB decode kernel, so there is no path to check.
-    expect_swapab = (
-        None if train or not hasattr(fwd_ops, "swapab_decode_supported")
-        else _expect_swapab(seqlen_q, d, dv, nheads, nheads_kv, fa_version)
+    swapab_expected = (
+        None if train or not SWAPAB_AVAILABLE
+        else expect_swapab(seqlen_q, d, dv, nheads, nheads_kv, fa_version)
     )
-    with (_record_swapab() if expect_swapab is not None else contextlib.nullcontext([])) as swapab_taken:
+    with record_swapab() as swapab_taken:
         out, lse = flashmask_attention(
             q,
             k,
@@ -375,19 +343,19 @@ def _check_flashmask(
     # Check that FlashAttention's numerical error is at most twice the numerical error
     # of a Pytorch implementation.
 
-    _assert_all_written("out", out)
+    assert_all_written("out", out)
     assert (out - out_ref).abs().max().item() <= rtol * (out_bf16 - out_ref).abs().max().item() + fwd_atol
 
     if not train:
-        if expect_swapab is not None:
+        if swapab_expected is not None:
             took_swapab = True in swapab_taken
-            assert took_swapab == expect_swapab, (
-                f"expected the {'SwapAB decode' if expect_swapab else 'main'} forward kernel, "
+            assert took_swapab == swapab_expected, (
+                f"expected the {'SwapAB decode' if swapab_expected else 'main'} forward kernel, "
                 f"but the {'SwapAB decode' if took_swapab else 'main'} kernel ran"
             )
-        _check_lse(
+        check_lse(
             lse, q_ref, k_ref, q_bf16, k_bf16, attn_bias, causal, rtol, sink_ref,
-            strict_sink=bool(expect_swapab),
+            strict_sink=bool(swapab_expected),
         )
         paddle.device.cuda.empty_cache()
         return
@@ -398,7 +366,7 @@ def _check_flashmask(
     out_bf16.backward(g)
 
     for name, grad in (("dQ", q.grad), ("dK", k.grad)) + ((("dV", v.grad),) if not kv_shared else ()):
-        _assert_all_written(name, grad)
+        assert_all_written(name, grad)
 
     print(f"flashmask dQ max diff: {(q.grad - q_ref.grad).abs().max().item()}")
     print(f"flashmask dK max diff: {(k.grad - k_ref.grad).abs().max().item()}")
@@ -485,105 +453,9 @@ def _check_flashmask(
 # main kernel.
 # ---------------------------------------------------------------------------
 
-# (d, dv) pairs the SwapAB decode kernel supports.
-SWAPAB_D_DV = ((128, 128), (192, 128), (256, 256), (512, 512), (576, 512))
-
 # Marks an infer_shape_cases row without learnable_sink. An object (not None) keeps the
 # pytest id "sink_dtype<i>", which conftest's _ID_RE parses.
 NO_SINK = object()
-
-
-def _expect_swapab(seqlen_q, d, dv, nheads, nheads_kv, fa_version):
-    """Whether this inference call should take the SwapAB decode kernel."""
-    qhpk = nheads // nheads_kv
-    return (
-        fa_version == 4
-        and paddle.device.cuda.get_device_capability()[0] == 10
-        and seqlen_q == 1
-        and (d, dv) in SWAPAB_D_DV
-        # O of all the query heads of one KV head must fit in TMEM.
-        and qhpk <= (16 if dv == 512 else 32)
-    )
-
-
-@contextlib.contextmanager
-def _record_swapab():
-    """Record what each swapab_decode_supported call in _flash_attn_fwd returns.
-
-    It is the last condition of the SwapAB branch, so True means the branch ran.
-    """
-    real = fwd_ops.swapab_decode_supported
-    taken = []
-
-    def spy(*args, **kwargs):
-        ok = real(*args, **kwargs)
-        taken.append(bool(ok))
-        return ok
-
-    with mock.patch.object(fwd_ops, "swapab_decode_supported", spy):
-        yield taken
-
-
-def _lse_ref(q, k, attn_bias, causal, upcast, sink=None):
-    """(b, h, sq) natural-log LSE of the masked scores, and the rows with every key masked.
-
-    upcast=False is the naive low-precision run: the scores are rounded to the input
-    dtype, with k scaled first as attention_ref(reorder_ops=True) does. A learnable sink
-    (h,) is one more score per head, as in attention_ref, so no row is then empty.
-    """
-    seqlen_q, seqlen_k, d = q.shape[1], k.shape[1], q.shape[-1]
-    qhpk = q.shape[2] // k.shape[2]
-    if upcast:
-        q, k = q.astype(paddle.float32), k.astype(paddle.float32)
-    q = q.transpose([0, 2, 1, 3])
-    k = paddle.repeat_interleave(k.transpose([0, 2, 1, 3]), qhpk, axis=1)
-    scale = 1.0 / math.sqrt(d)
-    if upcast:
-        scores = paddle.matmul(q * scale, k, transpose_y=True)
-    else:
-        scores = paddle.matmul(q, k * scale, transpose_y=True).astype(paddle.float32)
-    if causal:
-        # bottom-right aligned, as in attention_ref
-        row = paddle.arange(seqlen_q).reshape([seqlen_q, 1])
-        col = paddle.arange(seqlen_k).reshape([1, seqlen_k])
-        scores = scores.masked_fill(col > row + seqlen_k - seqlen_q, float("-inf"))
-    if attn_bias is not None:
-        scores = scores + attn_bias.astype(paddle.float32)
-    if sink is not None:
-        b, h = scores.shape[0], scores.shape[1]
-        sink_col = sink.astype(paddle.float32).reshape([1, h, 1, 1]).expand([b, h, seqlen_q, 1])
-        scores = paddle.concat([scores, sink_col], axis=-1)
-    empty = (scores == float("-inf")).all(axis=-1)
-    lse = paddle.logsumexp(scores.masked_fill(empty.unsqueeze(-1), 0.0), axis=-1)
-    return lse.masked_fill(empty, float("-inf")), empty
-
-
-def _check_lse(
-    lse, q_ref, k_ref, q_bf16, k_bf16, attn_bias, causal, rtol, sink=None, strict_sink=True
-):
-    """LSE within rtol * the naive low-precision error; -inf where every key is masked.
-
-    With a sink the LSE includes it. strict_sink=False (main kernel) also accepts -inf
-    for a row with every key masked: the main kernel skips a fully masked tile and never
-    adds the sink there (its O is 0 either way). SwapAB must write LSE = sink.
-    """
-    lse_ref, empty = _lse_ref(q_ref, k_ref, attn_bias, causal, upcast=True, sink=sink)
-    lse_naive, _ = _lse_ref(q_bf16, k_bf16, attn_bias, causal, upcast=False, sink=sink)
-    assert list(lse.shape) == list(lse_ref.shape), f"lse shape {lse.shape} != {lse_ref.shape}"
-    # NaN also flags an LSE entry the kernel never wrote (_poison_empty).
-    assert not bool(paddle.isnan(lse).any().item()), "flashmask lse has NaN"
-    assert bool((lse.masked_select(empty) == float("-inf")).all().item()), (
-        "flashmask lse is not -inf for a fully masked row"
-    )
-    keep = ~empty
-    if sink is not None and not strict_sink:
-        _, keys_empty = _lse_ref(q_ref, k_ref, attn_bias, causal, upcast=True)
-        keep = keep & ~(keys_empty & (lse == float("-inf")))
-    if bool(keep.any().item()):
-        err = (lse - lse_ref).abs().masked_select(keep).max().item()
-        naive_err = (lse_naive - lse_ref).abs().masked_select(keep).max().item()
-        print(f"flashmask LSE max diff: {err}, naive low-precision: {naive_err}")
-        assert err <= rtol * naive_err + 1e-3, f"lse max diff {err} > {rtol} * {naive_err} + 1e-3"
 
 # batch_size, seqlen_q, seqlen_k, nheads, nheads_kv, sink_dtype
 infer_shape_cases = [
@@ -598,6 +470,11 @@ infer_shape_cases = [
     (2, 1, 32768 + 3, 8, 4, NO_SINK),
     (128, 1, 256, 16, 1, NO_SINK),
     (2, 1, 4097, 128, 4, NO_SINK),
+    # Long KV, 8 query heads: MHA / GQA / MQA, run over every (d, dv) including the
+    # SM100 big-head-dim kernels.
+    (1, 1, 16384, 8, 8, NO_SINK),
+    (3, 1, 16385, 8, 2, NO_SINK),
+    (2, 1, 16383, 8, 1, NO_SINK),
     # learnable_sink on SwapAB: one split, 32 splits (sink on split 0 only), 4 splits with
     # GQA (sink indexed per query head), MHA
     (2, 1, 1000, 16, 2, paddle.bfloat16),
