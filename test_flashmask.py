@@ -515,25 +515,42 @@ def test_flashmask_infer(
     )
 
 
-@pytest.mark.parametrize("seqlen_q", [1, 2], ids=["swapab-decode", "main"])
-def test_flashmask_infer_dominant_sink(seqlen_q):
+@pytest.mark.parametrize(
+    "seqlen_q, seqlen_k",
+    [
+        (1, 128),  # SwapAB decode kernel
+        (2, 128),  # main kernel
+        (1, 32768 + 3),  # SwapAB decode with KV split over several CTAs
+        (2, 32768 + 3),  # main kernel with split-KV and the combine pass
+    ],
+    ids=["swapab-decode", "main", "swapab-decode-split-kv", "main-split-kv"],
+)
+def test_flashmask_infer_dominant_sink(seqlen_q, seqlen_k):
     if 4 not in fa_versions or paddle.device.cuda.get_device_capability()[0] != 10:
         pytest.skip("requires SM100-family FA4")
-    if not SWAPAB_AVAILABLE:
+    # Only seqlen_q=1 needs the SwapAB decode kernel. The main kernel has the same
+    # sink fold (apply_learnable_sink, flash_fwd_sm100.py's correction epilogue), so
+    # seqlen_q=2 keeps covering the overflow on a build without SwapAB.
+    if seqlen_q == 1 and not SWAPAB_AVAILABLE:
         pytest.skip("requires a FlashMask with the SwapAB decode kernel")
     paddle.set_flags({"FLAGS_flash_attn_version": 4})
     q = paddle.zeros([1, seqlen_q, 8, 128], dtype=paddle.bfloat16)
-    k = paddle.zeros([1, 128, 1, 128], dtype=paddle.bfloat16)
+    k = paddle.zeros([1, seqlen_k, 1, 128], dtype=paddle.bfloat16)
     v = paddle.ones_like(k)
     sink = paddle.full([8], 100.0, dtype=paddle.float32)
 
     with record_swapab() as taken:
-        _, lse = flashmask_attention(q, k, v, learnable_sink=sink, return_softmax_lse=True)
-    assert (True in taken) == (seqlen_q == 1)
-    # All 128 KV logits are zero. log(exp(100) + 128) rounds to 100 in fp32,
-    # but exp(100 - max_kv) overflows if sink normalization uses the KV maximum.
+        out, lse = flashmask_attention(q, k, v, learnable_sink=sink, return_softmax_lse=True)
+    if SWAPAB_AVAILABLE:
+        assert (True in taken) == (seqlen_q == 1)
+    # All seqlen_k KV logits are zero. log(exp(100) + seqlen_k) rounds to 100 in fp32,
+    # but exp(100 - max_kv) overflows if sink normalization uses the KV maximum. Long
+    # KV also sends the partial rows through the split-KV combine (sink on split 0).
     assert bool(paddle.isfinite(lse).all().item()), f"dominant sink produced LSE {lse.tolist()}"
     assert (lse - 100.0).abs().max().item() < 1e-4
+    # The sink has no value vector, so O is ~seqlen_k * exp(-100) = 0.
+    assert bool(paddle.isfinite(out).all().item()), "dominant sink produced a non-finite O"
+    assert out.abs().max().item() < 1e-3
 
 
 def _fold_sink_f32(row_max_log2, row_sum, sink_val):
