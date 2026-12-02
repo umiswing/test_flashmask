@@ -526,14 +526,21 @@ def test_flashmask_infer(
     ids=["swapab-decode", "main", "swapab-decode-split-kv", "main-split-kv"],
 )
 def test_flashmask_infer_dominant_sink(seqlen_q, seqlen_k):
-    if 4 not in fa_versions or paddle.device.cuda.get_device_capability()[0] != 10:
-        pytest.skip("requires SM100-family FA4")
-    # Only seqlen_q=1 needs the SwapAB decode kernel. The main kernel has the same
-    # sink fold (apply_learnable_sink, flash_fwd_sm100.py's correction epilogue), so
-    # seqlen_q=2 keeps covering the overflow on a build without SwapAB.
-    if seqlen_q == 1 and not SWAPAB_AVAILABLE:
+    cap = paddle.device.cuda.get_device_capability()[0]
+    if not fa_versions or cap not in (9, 10):
+        pytest.skip("requires an SM90 (fa3) or SM100 (fa4) FlashMask forward")
+    # The SM90 forward has no split-KV (flashmask/cute/ops/fwd.py asserts), so only SM100
+    # runs the long-KV cases that go through the split-KV combine.
+    if cap == 9 and seqlen_k > 1024:
+        pytest.skip("SM90 forward has no split-KV; the combine pass is SM100-only")
+    # Only seqlen_q=1 on SM100 needs the SwapAB decode kernel. The main kernel has the same
+    # sink fold (apply_learnable_sink: SM100's correction epilogue, SM90's Softmax.finalize),
+    # so seqlen_q=2 keeps covering the overflow on a build without SwapAB, and SM90 runs
+    # every case on the main kernel.
+    if cap == 10 and seqlen_q == 1 and not SWAPAB_AVAILABLE:
         pytest.skip("requires a FlashMask with the SwapAB decode kernel")
-    paddle.set_flags({"FLAGS_flash_attn_version": 4})
+    # fa3 on SM90, fa4 on SM100: the same apply_learnable_sink fold backs both forwards.
+    paddle.set_flags({"FLAGS_flash_attn_version": fa_versions[0]})
     q = paddle.zeros([1, seqlen_q, 8, 128], dtype=paddle.bfloat16)
     k = paddle.zeros([1, seqlen_k, 1, 128], dtype=paddle.bfloat16)
     v = paddle.ones_like(k)
@@ -541,7 +548,7 @@ def test_flashmask_infer_dominant_sink(seqlen_q, seqlen_k):
 
     with record_swapab() as taken:
         out, lse = flashmask_attention(q, k, v, learnable_sink=sink, return_softmax_lse=True)
-    if SWAPAB_AVAILABLE:
+    if SWAPAB_AVAILABLE and cap == 10:
         assert (True in taken) == (seqlen_q == 1)
     # All seqlen_k KV logits are zero. log(exp(100) + seqlen_k) rounds to 100 in fp32,
     # but exp(100 - max_kv) overflows if sink normalization uses the KV maximum. Long
