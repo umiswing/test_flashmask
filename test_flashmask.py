@@ -513,3 +513,126 @@ def test_flashmask_infer(
         None if sink_dtype is NO_SINK else sink_dtype, kv_mode, fa_version, dtype,
         gen_startend_row_indices, train=False, softcap=softcap,
     )
+
+
+@pytest.mark.parametrize(
+    "seqlen_q, seqlen_k",
+    [
+        (1, 128),  # SwapAB decode kernel
+        (2, 128),  # main kernel
+        (1, 32768 + 3),  # SwapAB decode with KV split over several CTAs
+        (2, 32768 + 3),  # main kernel with split-KV and the combine pass
+    ],
+    ids=["swapab-decode", "main", "swapab-decode-split-kv", "main-split-kv"],
+)
+def test_flashmask_infer_dominant_sink(seqlen_q, seqlen_k):
+    cap = paddle.device.cuda.get_device_capability()[0]
+    if not fa_versions or cap not in (9, 10):
+        pytest.skip("requires an SM90 (fa3) or SM100 (fa4) FlashMask forward")
+    # The SM90 forward has no split-KV (flashmask/cute/ops/fwd.py asserts), so only SM100
+    # runs the long-KV cases that go through the split-KV combine.
+    if cap == 9 and seqlen_k > 1024:
+        pytest.skip("SM90 forward has no split-KV; the combine pass is SM100-only")
+    # Only seqlen_q=1 on SM100 needs the SwapAB decode kernel. The main kernel has the same
+    # sink fold (apply_learnable_sink: SM100's correction epilogue, SM90's Softmax.finalize),
+    # so seqlen_q=2 keeps covering the overflow on a build without SwapAB, and SM90 runs
+    # every case on the main kernel.
+    if cap == 10 and seqlen_q == 1 and not SWAPAB_AVAILABLE:
+        pytest.skip("requires a FlashMask with the SwapAB decode kernel")
+    # fa3 on SM90, fa4 on SM100: the same apply_learnable_sink fold backs both forwards.
+    paddle.set_flags({"FLAGS_flash_attn_version": fa_versions[0]})
+    q = paddle.zeros([1, seqlen_q, 8, 128], dtype=paddle.bfloat16)
+    k = paddle.zeros([1, seqlen_k, 1, 128], dtype=paddle.bfloat16)
+    v = paddle.ones_like(k)
+    sink = paddle.full([8], 100.0, dtype=paddle.float32)
+
+    with record_swapab() as taken:
+        out, lse = flashmask_attention(q, k, v, learnable_sink=sink, return_softmax_lse=True)
+    if SWAPAB_AVAILABLE and cap == 10:
+        assert (True in taken) == (seqlen_q == 1)
+    # All seqlen_k KV logits are zero. log(exp(100) + seqlen_k) rounds to 100 in fp32,
+    # but exp(100 - max_kv) overflows if sink normalization uses the KV maximum. Long
+    # KV also sends the partial rows through the split-KV combine (sink on split 0).
+    assert bool(paddle.isfinite(lse).all().item()), f"dominant sink produced LSE {lse.tolist()}"
+    assert (lse - 100.0).abs().max().item() < 1e-4
+    # The sink has no value vector, so O is ~seqlen_k * exp(-100) = 0.
+    assert bool(paddle.isfinite(out).all().item()), "dominant sink produced a non-finite O"
+    assert out.abs().max().item() < 1e-3
+
+
+def _fold_sink_f32(row_max_log2, row_sum, sink_val):
+    """float32 scalar mirror of flashmask/cute/softmax.py: apply_learnable_sink.
+
+    max_offset = 0 and empty_row_sum = 1 (no FP8). Returns (max, sum, correction);
+    the accumulated output numerator must be multiplied by the correction.
+    """
+    import numpy as np
+
+    f32 = np.float32
+    with np.errstate(over="ignore", invalid="ignore"):
+        sink_log2 = f32(sink_val) * f32(math.log2(math.e))
+        correction = f32(1.0)
+        if sink_log2 > row_max_log2:
+            correction = f32(np.exp2(f32(row_max_log2 - sink_log2)))
+            row_sum = f32(row_sum * correction + f32(1.0))
+            row_max_log2 = sink_log2
+        elif sink_log2 != f32(-math.inf):
+            row_sum = f32(row_sum + np.exp2(f32(sink_log2 - row_max_log2)))
+    return row_max_log2, row_sum, correction
+
+
+def _sink_case_reference(scores, sink):
+    """Exact float64 softmax with the sink as one extra zero-value logit.
+
+    Returns (lse, o) where o = sum_j p_j v_j with v = 1 (so o = 1 unless empty).
+    """
+    m = max([sink] + list(scores))
+    if m == -math.inf:
+        return -math.inf, 0.0
+    denom = math.exp(sink - m) + sum(math.exp(x - m) for x in scores)
+    return m + math.log(denom), sum(math.exp(x - m) for x in scores) / denom
+
+
+@pytest.mark.parametrize(
+    "scores, sink",
+    [
+        ([], 100.0),  # empty row, finite sink: LSE = sink, O = 0
+        ([], -math.inf),  # empty row, no sink: LSE = -inf, O = 0
+        ([0.0] * 128, -1.0),  # sink below the KV max: correction 1
+        ([0.0] * 128, 100.0),  # dominant sink: exp2(100*log2e - 0) overflows fp32
+        ([0.0] * 128, 0.0),  # sink exactly at the KV max
+    ],
+    ids=["empty-sink", "empty-no-sink", "sink-below-max", "dominant-sink", "sink-at-max"],
+)
+def test_apply_learnable_sink_scalar_cpu(scores, sink):
+    import numpy as np
+
+    f32 = np.float32
+    log2e = f32(math.log2(math.e))
+    # KV-only online-softmax statistics, as the kernels accumulate them.
+    if scores:
+        row_max_log2 = f32(max(scores)) * log2e
+        with np.errstate(over="ignore"):
+            row_sum = f32(sum(np.exp2(f32(x) * log2e - row_max_log2) for x in scores))
+        numerator = f32(sum(np.exp2(f32(x) * log2e - row_max_log2) for x in scores))  # v = 1
+    else:
+        row_max_log2, row_sum, numerator = f32(-math.inf), f32(0.0), f32(0.0)
+
+    row_max_log2, row_sum, correction = _fold_sink_f32(row_max_log2, row_sum, sink)
+    if row_sum == 0:
+        lse, o = f32(-math.inf), f32(0.0)
+    else:
+        lse = f32((row_max_log2 + f32(math.log2(row_sum))) * f32(math.log(2.0)))
+        o = f32(numerator * correction / row_sum)
+
+    lse_ref, o_ref = _sink_case_reference(scores, sink)
+    if math.isfinite(lse_ref):
+        assert abs(float(lse) - lse_ref) < 1e-4, f"LSE {float(lse)} vs {lse_ref}"
+    else:
+        assert lse == f32(-math.inf), f"LSE {float(lse)} should be -inf"
+    assert abs(float(o) - o_ref) < 1e-4, f"O numerator scaling: {float(o)} vs {o_ref}"
+
+    # The old fold exp2(sink*log2e - max_kv*log2e) is the overflow being fixed.
+    if scores and sink > max(scores):
+        with np.errstate(over="ignore"):
+            assert np.exp2(f32(sink) * log2e - f32(max(scores)) * log2e) == f32(math.inf)
